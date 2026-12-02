@@ -2,6 +2,8 @@
 
 import base64
 import calendar
+import hashlib
+import hmac
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -441,7 +443,69 @@ def daily_problem_identity(title):
     )
 
 
-def render_daily_problem(day, index, question, answer):
+DAILY_AI_SHEET = "일일예상문제_AI답안"
+
+
+def render_daily_ai_answer(workbook, day, question, key):
+    answer_id = hashlib.sha256(f"{day}\n{question}".encode("utf-8")).hexdigest()
+    try:
+        sheet = workbook.worksheet(DAILY_AI_SHEET)
+        cell = sheet.find(answer_id, in_column=1)
+        saved = (sheet.cell(cell.row, 2).value or "") if cell else ""
+    except gspread.WorksheetNotFound:
+        sheet, cell, saved = None, None, ""
+    except Exception:
+        st.error("AI 답안을 불러올 수 없습니다.")
+        return
+
+    if saved:
+        st.markdown(saved)
+    else:
+        st.caption("저장된 AI 답안이 없습니다.")
+    password = str(st.secrets.get("chat_study_password", ""))
+    if not password:
+        st.caption("AI 답안을 저장하려면 chat_study_password 설정이 필요합니다.")
+        return
+
+    with st.expander("AI 답안 편집"):
+        version = hashlib.sha256(saved.encode("utf-8")).hexdigest()[:16]
+        with st.form(f"daily_ai_form_{key}_{version}"):
+            draft = st.text_area("AI 답안 (마크다운)", saved, height=260, max_chars=45000)
+            unlocked = st.session_state.get("chat_study_unlocked", False)
+            entered = "" if unlocked else st.text_input("편집 비밀번호", type="password")
+            submitted = st.form_submit_button("AI 답안 저장")
+        if not submitted:
+            return
+        if not unlocked and not hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
+            st.error("비밀번호가 맞지 않습니다.")
+            return
+        if not draft.strip():
+            st.error("저장할 AI 답안을 입력하세요.")
+            return
+
+        try:
+            if sheet is None:
+                try:
+                    sheet = workbook.add_worksheet(DAILY_AI_SHEET, rows=100, cols=2)
+                except gspread.APIError:
+                    sheet = workbook.worksheet(DAILY_AI_SHEET)
+            current = sheet.find(answer_id, in_column=1)
+            latest = (sheet.cell(current.row, 2).value or "") if current else ""
+            if latest != saved:
+                st.warning("다른 곳에서 AI 답안이 수정되었습니다. 최신 답안을 다시 열어 확인하세요.")
+                return
+            if current:
+                sheet.update(values=[[draft]], range_name=f"B{current.row}", raw=True)
+            else:
+                sheet.append_row([answer_id, draft], value_input_option="RAW", table_range="A:B")
+        except Exception:
+            st.error("AI 답안을 저장할 수 없습니다.")
+            return
+        st.session_state[f"daily_ai_saved_{key}"] = True
+        st.rerun()
+
+
+def render_daily_problem(workbook, day, index, question, answer):
     key = f"{day}_{index}"
     draft_key = f"daily_draft_{key}"
     input_key = f"daily_input_{key}"
@@ -449,32 +513,43 @@ def render_daily_problem(day, index, question, answer):
     def keep_draft():
         st.session_state[draft_key] = st.session_state[input_key]
 
+    def toggle_button(section, label, hide_label):
+        state_key = f"daily_{section}_visible_{key}"
+        visible = st.session_state.get(state_key, False)
+
+        def toggle():
+            st.session_state[state_key] = not st.session_state.get(state_key, False)
+
+        st.button(hide_label if visible else label, key=f"daily_{section}_button_{key}", on_click=toggle)
+        return visible
+
     st.markdown(question)
-    if input_key not in st.session_state:
-        st.session_state[input_key] = st.session_state.get(draft_key, "")
-    st.text_area(
-        "풀이 노트",
-        key=input_key,
-        height=200,
-        placeholder="모범답안을 열기 전에 직접 풀어보세요.",
-        on_change=keep_draft,
-    )
-    if not answer:
-        st.caption("이 문제에 연결된 모범답안이 없습니다.")
-        return
-    answer_key = f"daily_answer_visible_{key}"
-    visible = st.session_state.get(answer_key, False)
+    if toggle_button("note", "풀이 노트 작성", "풀이 노트 접기"):
+        if input_key not in st.session_state:
+            st.session_state[input_key] = st.session_state.get(draft_key, "")
+        st.text_area(
+            "풀이 노트",
+            key=input_key,
+            height=200,
+            placeholder="모범답안을 열기 전에 직접 풀어보세요.",
+            on_change=keep_draft,
+        )
 
-    def toggle_answer():
-        st.session_state[answer_key] = not st.session_state.get(answer_key, False)
-
-    st.button(
-        "모범답안 숨기기" if visible else "모범답안 보기",
-        key=f"daily_answer_button_{key}",
-        on_click=toggle_answer,
-    )
-    if visible:
-        st.markdown(answer)
+    model_column, ai_column = st.columns(2)
+    with model_column:
+        show_model = toggle_button("answer", "모범답안 보기", "모범답안 숨기기")
+    with ai_column:
+        show_ai = toggle_button("ai", "AI 답안", "AI 답안 숨기기")
+    if show_model:
+        if answer:
+            st.markdown(answer)
+        else:
+            st.caption("이 문제에 연결된 모범답안이 없습니다.")
+    if show_ai:
+        st.subheader("AI 답안")
+        if st.session_state.pop(f"daily_ai_saved_{key}", False):
+            st.success("AI 답안을 저장했습니다.")
+        render_daily_ai_answer(workbook, day, question, key)
 
 
 def render_chat_study():
@@ -509,7 +584,7 @@ def render_chat_study():
                 tabs = st.tabs([f"문제 {index}" for index in range(1, len(problems) + 1)])
                 for index, (tab, (question, answer)) in enumerate(zip(tabs, problems), start=1):
                     with tab:
-                        render_daily_problem(date, index, question, answer)
+                        render_daily_problem(workbook, date, index, question, answer)
             else:
                 st.info("저장된 예상문제가 없습니다.")
 
