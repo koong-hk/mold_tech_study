@@ -1811,15 +1811,22 @@ elif st.session_state.main_mode == "note":
                                 st.error(f"이미지 업로드 실패: {e}")
                                 st.stop()
 
-                    note["category"] = edit_cat
-                    note["title"] = edit_title
-                    note["content"] = format_to_markdown(edit_content)
-                    note["links"] = [line.strip() for line in edit_links_raw.split('\n') if line.strip()]
-                    note["images"] = keep_imgs
-                    note["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    
-                    if not save_notes(st.session_state.notes):
+                    updated_note = {
+                        **note,
+                        "category": edit_cat,
+                        "title": edit_title,
+                        "content": format_to_markdown(edit_content),
+                        "links": [line.strip() for line in edit_links_raw.split('\n') if line.strip()],
+                        "images": keep_imgs,
+                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    }
+                    updated_notes = [
+                        updated_note if current is note else current
+                        for current in st.session_state.notes
+                    ]
+                    if not save_notes(updated_notes):
                         st.stop()
+                    st.session_state.notes = updated_notes
                     st.toast("노트가 성공적으로 수정되었습니다!")
                     st.session_state.note_sub_mode = "detail"
                     st.rerun()
@@ -1921,7 +1928,7 @@ elif st.session_state.main_mode == "note":
 
         if show_create_form:
             with st.expander("📝 새 학습노트 등록", expanded=True):
-                with st.form(key="new_note_form", clear_on_submit=True):
+                with st.form(key="new_note_form"):
                     c1, c2 = st.columns([1, 2])
                     with c1:
                         new_cat = st.selectbox("분류", NOTE_CATEGORIES)
@@ -1964,9 +1971,10 @@ elif st.session_state.main_mode == "note":
                                 "images": imgs_list,
                                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M")
                             }
-                            st.session_state.notes.insert(0, new_entry)
-                            if not save_notes(st.session_state.notes):
+                            updated_notes = [new_entry, *st.session_state.notes]
+                            if not save_notes(updated_notes):
                                 st.stop()
+                            st.session_state.notes = updated_notes
                             st.toast("새 학습노트가 추가되었습니다!", icon="✅")
                     
                             st.session_state.selected_note_id = new_id
