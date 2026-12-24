@@ -1344,7 +1344,7 @@ elif st.session_state.main_mode == "exam":
             return (
                 "📄" if has_text(data.get("concept")) else "-",
                 "📄" if has_text(data.get("answer")) else "-",
-                "📁" if has_text(data.get("memo")) else "-",
+                "📎" if has_text(data.get("memo")) else "-",
                 "🔍" if has_text(data.get("search_query")) else "-",
                 "🖼️" if data.get("image_notes") else "-",
             )
