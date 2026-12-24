@@ -1332,8 +1332,29 @@ elif st.session_state.main_mode == "exam":
         st.markdown("<h1>📚 금형기술사 기출문제 리스트</h1>", unsafe_allow_html=True)
         st.write("필터링된 문제 목록입니다. 목록에서 문제를 선택한 후 하단 버튼을 클릭하면 상세 학습 화면으로 이동합니다.")
         
+        # 각 상세 탭의 실제 자료 유무를 학습노트 첨부 표기와 동일한 방식으로 표시한다.
+        def exam_tab_status(question):
+            data = st.session_state.user_data[question]
+
+            def has_text(value):
+                return isinstance(value, str) and bool(value.strip())
+
+            return (
+                "📄" if has_text(data.get("concept")) else "-",
+                "📄" if has_text(data.get("answer")) else "-",
+                "📁" if has_text(data.get("memo")) else "-",
+                "🔍" if has_text(question) else "-",  # 4번 탭의 기본 검색어는 문제 문장
+                "🖼️" if data.get("image_notes") else "-",
+            )
+
+        tab_columns = ["탭1", "탭2", "탭3", "탭4", "탭5"]
+        exam_list_df = filtered_df.copy()
+        tab_statuses = exam_list_df["문제"].map(exam_tab_status)
+        for idx, column in enumerate(tab_columns):
+            exam_list_df[column] = tab_statuses.map(lambda status, idx=idx: status[idx])
+
         event = st.dataframe(
-            filtered_df[['회차', '교시', '분류', '문제', '조회수', '중요도(별)']], 
+            exam_list_df[['회차', '교시', '분류', '문제', *tab_columns, '조회수', '중요도(별)']], 
             use_container_width=True, 
             hide_index=True,
             on_select="rerun",
@@ -1343,6 +1364,11 @@ elif st.session_state.main_mode == "exam":
                 "교시": st.column_config.Column("교시", width=60),
                 "분류": st.column_config.Column("분류", width=110),
                 "문제": st.column_config.Column("문제", width=680),
+                "탭1": st.column_config.Column("1", width=36, help="답안 개념 설명"),
+                "탭2": st.column_config.Column("2", width=36, help="모범 답안"),
+                "탭3": st.column_config.Column("3", width=36, help="추가 자료 및 메모"),
+                "탭4": st.column_config.Column("4", width=36, help="구글 검색 (기본 검색어: 문제 문장)"),
+                "탭5": st.column_config.Column("5", width=36, help="이미지 및 설명 자료"),
                 "조회수": st.column_config.Column("조회수", width=70),
                 "중요도(별)": st.column_config.Column("중요도(별)", width=100)
             }
