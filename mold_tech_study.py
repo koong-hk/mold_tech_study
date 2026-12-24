@@ -1582,34 +1582,81 @@ elif st.session_state.main_mode == "exam":
             st.markdown("### 5. 이미지 및 설명 자료")
             
             with st.expander("➕ 새 이미지 및 설명 추가하기", expanded=False):
-                uploaded_img = st.file_uploader(
-                    "이미지 파일 업로드", 
-                    type=["png", "jpg", "jpeg", "webp", "gif"], 
-                    key=f"uploader_{q_text}"
+                # 저장 성공 시에만 위젯을 초기화하여 중복 등록을 방지한다.
+                upload_revision_key = f"img_upload_revision_{q_text}"
+                upload_revision = st.session_state.get(upload_revision_key, 0)
+                upload_key = f"uploader_{q_text}_{upload_revision}"
+                uploaded_imgs = st.file_uploader(
+                    "이미지 파일 업로드 (복수 선택 가능)",
+                    type=["png", "jpg", "jpeg", "webp", "gif"],
+                    accept_multiple_files=True,
+                    key=upload_key,
+                    help="여러 이미지 파일을 동시에 선택하거나 추가할 수 있습니다."
                 )
-                img_caption = st.text_input("이미지 제목/캡션 (선택)", key=f"img_cap_{q_text}")
-                img_note = st.text_area(
-                    "이미지 설명 내용 입력 (마크다운 서식 지원)", 
-                    height=150, 
-                    key=f"img_note_{q_text}"
-                )
-                
+
+                image_entries = []
+                if uploaded_imgs:
+                    st.caption(f"{len(uploaded_imgs)}개 이미지 선택됨")
+                    for img_idx, uploaded_img in enumerate(uploaded_imgs):
+                        file_key = getattr(uploaded_img, "file_id", None) or f"{img_idx}_{uploaded_img.name}"
+                        field_key = f"{upload_key}_{file_key}"
+                        with st.container(border=True):
+                            st.caption(f"{img_idx + 1}. {uploaded_img.name}")
+                            img_caption = st.text_input(
+                                "이미지 제목/캡션 (선택)",
+                                key=f"img_cap_{field_key}",
+                                placeholder=uploaded_img.name
+                            )
+                            img_note = st.text_area(
+                                "이미지 설명 내용 입력 (마크다운 서식 지원)",
+                                height=150,
+                                key=f"img_note_{field_key}"
+                            )
+                        image_entries.append((uploaded_img, img_caption, img_note))
+
                 if st.button("💾 이미지 및 설명 저장", key=f"btn_save_img_{q_text}", type="primary"):
-                    if uploaded_img is not None:
+                    if not image_entries:
+                        st.warning("업로드할 이미지 파일을 선택해 주세요.")
+                    else:
+                        new_image_items = []
                         try:
-                            new_image_item = upload_image_to_drive(uploaded_img)
-                            new_image_item.update({"caption": img_caption or uploaded_img.name, "note": img_note})
-                            st.session_state.user_data[q_text]['image_notes'].append(new_image_item)
+                            progress = st.progress(0, text="이미지 업로드 중...")
+                            for img_idx, (uploaded_img, img_caption, img_note) in enumerate(image_entries):
+                                uploaded_img.seek(0)
+                                new_image_item = upload_image_to_drive(uploaded_img)
+                                new_image_item.update({"caption": img_caption.strip() or uploaded_img.name, "note": img_note})
+                                new_image_items.append(new_image_item)
+                                progress.progress((img_idx + 1) / len(image_entries),
+                                                  text=f"이미지 업로드 {img_idx + 1}/{len(image_entries)}")
+                        except Exception as e:
+                            # 아직 학습 데이터에 연결되지 않은 이번 배치의 파일만 정리한다.
+                            if new_image_items:
+                                try:
+                                    with get_drive_session() as session:
+                                        for item in new_image_items:
+                                            try:
+                                                session.delete(
+                                                    f"https://www.googleapis.com/drive/v3/files/{item['drive_file_id']}",
+                                                    params={"supportsAllDrives": "true"},
+                                                    timeout=20,
+                                                )
+                                            except Exception:
+                                                pass
+                                except Exception:
+                                    pass
+                            st.error(f"이미지 업로드 실패: {e}. 기존 저장 자료는 변경되지 않았습니다.")
+                        else:
+                            stored_items = st.session_state.user_data[q_text]['image_notes']
+                            previous_count = len(stored_items)
+                            stored_items.extend(new_image_items)
                             if save_user_data(st.session_state.user_data):
-                                st.toast("이미지와 설명이 성공적으로 저장되었습니다!")
+                                st.session_state[upload_revision_key] = upload_revision + 1
+                                st.toast(f"이미지 {len(new_image_items)}개와 설명이 성공적으로 저장되었습니다!")
                                 st.rerun()
                             else:
-                                st.session_state.user_data[q_text]['image_notes'].pop()
-                        except Exception as e:
-                            st.error(f"이미지 저장 실패: {e}")
-                    else:
-                        st.warning("업로드할 이미지 파일을 선택해 주세요.")
-    
+                                del stored_items[previous_count:]
+                                st.error("이미지 정보를 저장하지 못했습니다. 다시 시도해 주세요.")
+
             st.write("---")
             image_notes_list = q_data.get('image_notes', [])
     
