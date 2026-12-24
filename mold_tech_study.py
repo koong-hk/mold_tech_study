@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+from urllib.parse import quote_plus
 import pandas as pd
 import streamlit as st
 import gspread
@@ -1231,7 +1232,7 @@ with st.sidebar:
         if q not in st.session_state.user_data:
             st.session_state.user_data[q] = {
                 'clicks': 0, 'importance': 3, 
-                'concept': '', 'answer': '', 'memo': '',
+                'concept': '', 'answer': '', 'memo': '', 'search_query': '',
                 'image_notes': []
             }
         else:
@@ -1240,6 +1241,7 @@ with st.sidebar:
             st.session_state.user_data[q].setdefault('concept', '')
             st.session_state.user_data[q].setdefault('answer', '')
             st.session_state.user_data[q].setdefault('memo', '')
+            st.session_state.user_data[q].setdefault('search_query', '')
             st.session_state.user_data[q].setdefault('image_notes', [])
 
     df['조회수'] = df['문제'].apply(lambda x: st.session_state.user_data[x]['clicks'])
@@ -1343,7 +1345,7 @@ elif st.session_state.main_mode == "exam":
                 "📄" if has_text(data.get("concept")) else "-",
                 "📄" if has_text(data.get("answer")) else "-",
                 "📁" if has_text(data.get("memo")) else "-",
-                "🔍" if has_text(question) else "-",  # 4번 탭의 기본 검색어는 문제 문장
+                "🔍" if has_text(data.get("search_query")) else "-",
                 "🖼️" if data.get("image_notes") else "-",
             )
 
@@ -1367,7 +1369,7 @@ elif st.session_state.main_mode == "exam":
                 "탭1": st.column_config.Column("1", width=36, help="답안 개념 설명"),
                 "탭2": st.column_config.Column("2", width=36, help="모범 답안"),
                 "탭3": st.column_config.Column("3", width=36, help="추가 자료 및 메모"),
-                "탭4": st.column_config.Column("4", width=36, help="구글 검색 (기본 검색어: 문제 문장)"),
+                "탭4": st.column_config.Column("4", width=36, help="구글 검색 (직접 저장한 검색어)"),
                 "탭5": st.column_config.Column("5", width=36, help="이미지 및 설명 자료"),
                 "조회수": st.column_config.Column("조회수", width=70),
                 "중요도(별)": st.column_config.Column("중요도(별)", width=100)
@@ -1586,10 +1588,31 @@ elif st.session_state.main_mode == "exam":
         # TAB 4: 구글 검색
         with tab4:
             st.markdown("### 4. 구글 검색")
-            search_query = st.text_input("검색어 입력", value=q_text)
-            
+            search_key = f"exam_search_query_{q_text}"
+            if search_key not in st.session_state:
+                st.session_state[search_key] = q_data.get("search_query") or ""
+
+            def save_exam_search_query():
+                data = st.session_state.user_data[q_text]
+                previous_query = data.get("search_query") or ""
+                new_query = st.session_state[search_key].strip()
+                if new_query == previous_query:
+                    return
+                data["search_query"] = new_query
+                if not save_user_data(st.session_state.user_data):
+                    data["search_query"] = previous_query
+                    st.session_state[search_key] = previous_query
+
+            search_query = st.text_input(
+                "검색어 입력",
+                key=search_key,
+                placeholder="검색어를 직접 입력하세요",
+                on_change=save_exam_search_query,
+                help="Enter 키를 누르거나 입력창 밖을 클릭하면 저장됩니다. 검색어를 지우면 목록의 아이콘도 사라집니다."
+            ).strip()
+
             if search_query:
-                encoded_query = search_query.replace(" ", "+")
+                encoded_query = quote_plus(search_query)
                 search_url = f"https://www.google.com/search?q={encoded_query}"
                 
                 st.markdown(
