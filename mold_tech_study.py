@@ -920,6 +920,144 @@ def show_stored_image(item, *, max_width=None):
         st.warning(f"이미지를 불러올 수 없습니다: {e}")
 
 
+
+def image_note_images(item):
+    """새 그룹 형식과 기존 단일 이미지 자료를 함께 지원한다."""
+    if isinstance(item, dict):
+        if isinstance(item.get("images"), list) and item["images"]:
+            return item["images"]
+        if item.get("drive_file_id") or item.get("image_base64"):
+            return [{key: item[key] for key in ("drive_file_id", "image_base64") if item.get(key)}]
+        return []
+    return [item] if item else []
+
+
+def upload_image_note_batch(files):
+    """모든 파일을 업로드하거나 실패한 배치의 새 파일만 정리한다."""
+    uploaded = []
+    progress = st.progress(0, text="이미지 업로드 중...")
+    try:
+        for index, file in enumerate(files):
+            file.seek(0)
+            uploaded.append(upload_image_to_drive(file))
+            progress.progress((index + 1) / len(files),
+                              text=f"이미지 업로드 {index + 1}/{len(files)}")
+    except Exception:
+        if uploaded:
+            try:
+                with get_drive_session() as session:
+                    for item in uploaded:
+                        try:
+                            session.delete(
+                                f"https://www.googleapis.com/drive/v3/files/{item['drive_file_id']}",
+                                params={"supportsAllDrives": "true"}, timeout=20)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        raise
+    finally:
+        progress.empty()
+    return uploaded
+
+
+def render_image_note_carousel(images, height=500):
+    """고정 높이, 터치 좌우 스와이프 및 이전/다음 버튼을 지원하는 슬라이드."""
+    import streamlit.components.v1 as components
+
+    if not images:
+        st.caption("등록된 이미지 원본이 없습니다.")
+        return
+
+    slides = []
+    mime_types = {"JPEG": "image/jpeg", "PNG": "image/png",
+                  "WEBP": "image/webp", "GIF": "image/gif"}
+    for index, item in enumerate(images, start=1):
+        try:
+            raw = image_bytes_from_item(item)
+            with Image.open(io.BytesIO(raw)) as source:
+                mime = mime_types.get(source.format)
+                if not mime:
+                    buffer = io.BytesIO()
+                    source.convert("RGB").save(buffer, format="PNG")
+                    raw, mime = buffer.getvalue(), "image/png"
+            encoded = base64.b64encode(raw).decode("ascii")
+            content = f'<img src="data:{mime};base64,{encoded}" alt="등록 이미지 {index}" draggable="false">'
+        except Exception:
+            content = '<div class="missing">이미지를 불러올 수 없습니다.</div>'
+        slides.append(f'<div class="slide">{content}</div>')
+
+    controls = """
+        <div class="controls">
+            <button id="prev" type="button" aria-label="이전 이미지">‹</button>
+            <span id="count" aria-live="polite"></span>
+            <button id="next" type="button" aria-label="다음 이미지">›</button>
+        </div>
+    """ if len(slides) > 1 else ""
+    template = """
+    <!doctype html><html lang="ko"><meta charset="utf-8">
+    <style>
+      * {box-sizing:border-box}
+      html,body {height:100%;margin:0;overflow:hidden;color:#26374b;font:14px system-ui,sans-serif}
+      .carousel {height:100%;display:flex;flex-direction:column;gap:6px}
+      .track {flex:1;min-height:0;display:flex;overflow-x:auto;overflow-y:hidden;
+        scroll-snap-type:x mandatory;scroll-behavior:smooth;scrollbar-width:none;
+        border:1px solid #8b9bb544;border-radius:8px;background:#f3f5f7}
+      .track::-webkit-scrollbar {display:none}
+      .slide {flex:0 0 100%;min-width:0;height:100%;scroll-snap-align:start;
+        scroll-snap-stop:always;display:flex;align-items:center;justify-content:center}
+      .slide img {display:block;width:100%;height:100%;object-fit:contain}
+      .missing {padding:12px;text-align:center}
+      .controls {height:38px;flex:none;display:flex;align-items:center;justify-content:center;gap:12px}
+      .controls button {width:44px;height:36px;border:1px solid #8293a5;border-radius:6px;
+        background:#f3f5f7;color:#253b53;font-size:25px;line-height:1;cursor:pointer}
+      .controls button:disabled {opacity:.4;cursor:default}
+      #count {min-width:64px;text-align:center;font-weight:600;color:#718096}
+      @media (prefers-color-scheme:dark) {
+        .track {background:#262b33}
+        .controls button {background:#303742;color:#f3f5f7}
+        #count {color:#aab7c8}
+      }
+    </style>
+    <div class="carousel">
+      <div class="track" id="track" tabindex="0" aria-label="등록 이미지 슬라이드">__SLIDES__</div>
+      __CONTROLS__
+    </div>
+    <script>
+      const track = document.getElementById("track");
+      const total = track.children.length;
+      const prev = document.getElementById("prev");
+      const next = document.getElementById("next");
+      const count = document.getElementById("count");
+      let active = 0;
+      function sync() {
+        active = Math.max(0, Math.min(total - 1, Math.round(track.scrollLeft / Math.max(1, track.clientWidth))));
+        if (count) count.textContent = (active + 1) + " / " + total;
+        if (prev) prev.disabled = active === 0;
+        if (next) next.disabled = active === total - 1;
+      }
+      function move(delta) {
+        const target = Math.max(0, Math.min(total - 1, active + delta));
+        track.scrollTo({left: target * track.clientWidth, behavior:"smooth"});
+      }
+      if (prev) prev.addEventListener("click", () => move(-1));
+      if (next) next.addEventListener("click", () => move(1));
+      track.addEventListener("scroll", sync, {passive:true});
+      track.addEventListener("keydown", e => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault(); move(e.key === "ArrowLeft" ? -1 : 1);
+        }
+      });
+      window.addEventListener("resize", () => {
+        track.scrollTo({left:active * track.clientWidth, behavior:"instant"}); sync();
+      });
+      sync();
+    </script></html>
+    """
+    components.html(template.replace("__SLIDES__", "".join(slides)).replace("__CONTROLS__", controls),
+                    height=height, scrolling=False)
+
+
 def convert_image_to_base64(uploaded_file, max_size=(800, 800), quality=75):
     """
     업로드된 이미지를 800px 이하로 축소 및 JPEG 압축하여 
@@ -1629,9 +1767,8 @@ elif st.session_state.main_mode == "exam":
         # TAB 5: 이미지 및 설명 자료
         with tab5:
             st.markdown("### 5. 이미지 및 설명 자료")
-            
+
             with st.expander("➕ 새 이미지 및 설명 추가하기", expanded=False):
-                # 저장 성공 시에만 위젯을 초기화하여 중복 등록을 방지한다.
                 upload_revision_key = f"img_upload_revision_{q_text}"
                 upload_revision = st.session_state.get(upload_revision_key, 0)
                 upload_key = f"uploader_{q_text}_{upload_revision}"
@@ -1640,139 +1777,127 @@ elif st.session_state.main_mode == "exam":
                     type=["png", "jpg", "jpeg", "webp", "gif"],
                     accept_multiple_files=True,
                     key=upload_key,
-                    help="여러 이미지 파일을 동시에 선택하거나 추가할 수 있습니다."
+                    help="선택한 모든 이미지를 하나의 제목과 설명으로 묶어 저장합니다."
                 )
-
-                image_entries = []
+                img_caption = st.text_input("제목/캡션", key=f"img_cap_{upload_key}")
+                img_note = st.text_area("공통 이미지 설명 (마크다운 서식 지원)",
+                                        height=150, key=f"img_note_{upload_key}")
                 if uploaded_imgs:
-                    st.caption(f"{len(uploaded_imgs)}개 이미지 선택됨")
-                    for img_idx, uploaded_img in enumerate(uploaded_imgs):
-                        file_key = getattr(uploaded_img, "file_id", None) or f"{img_idx}_{uploaded_img.name}"
-                        field_key = f"{upload_key}_{file_key}"
-                        with st.container(border=True):
-                            st.caption(f"{img_idx + 1}. {uploaded_img.name}")
-                            img_caption = st.text_input(
-                                "이미지 제목/캡션 (선택)",
-                                key=f"img_cap_{field_key}",
-                                placeholder=uploaded_img.name
-                            )
-                            img_note = st.text_area(
-                                "이미지 설명 내용 입력 (마크다운 서식 지원)",
-                                height=150,
-                                key=f"img_note_{field_key}"
-                            )
-                        image_entries.append((uploaded_img, img_caption, img_note))
+                    st.caption(f"{len(uploaded_imgs)}개 이미지 선택됨 · 하나의 자료로 저장")
 
                 if st.button("💾 이미지 및 설명 저장", key=f"btn_save_img_{q_text}", type="primary"):
-                    if not image_entries:
+                    if not uploaded_imgs:
                         st.warning("업로드할 이미지 파일을 선택해 주세요.")
                     else:
-                        new_image_items = []
                         try:
-                            progress = st.progress(0, text="이미지 업로드 중...")
-                            for img_idx, (uploaded_img, img_caption, img_note) in enumerate(image_entries):
-                                uploaded_img.seek(0)
-                                new_image_item = upload_image_to_drive(uploaded_img)
-                                new_image_item.update({"caption": img_caption.strip() or uploaded_img.name, "note": img_note})
-                                new_image_items.append(new_image_item)
-                                progress.progress((img_idx + 1) / len(image_entries),
-                                                  text=f"이미지 업로드 {img_idx + 1}/{len(image_entries)}")
+                            new_images = upload_image_note_batch(uploaded_imgs)
                         except Exception as e:
-                            # 아직 학습 데이터에 연결되지 않은 이번 배치의 파일만 정리한다.
-                            if new_image_items:
-                                try:
-                                    with get_drive_session() as session:
-                                        for item in new_image_items:
-                                            try:
-                                                session.delete(
-                                                    f"https://www.googleapis.com/drive/v3/files/{item['drive_file_id']}",
-                                                    params={"supportsAllDrives": "true"},
-                                                    timeout=20,
-                                                )
-                                            except Exception:
-                                                pass
-                                except Exception:
-                                    pass
                             st.error(f"이미지 업로드 실패: {e}. 기존 저장 자료는 변경되지 않았습니다.")
                         else:
-                            stored_items = st.session_state.user_data[q_text]['image_notes']
-                            previous_count = len(stored_items)
-                            stored_items.extend(new_image_items)
+                            stored_items = q_data['image_notes']
+                            stored_items.append({
+                                "id": uuid.uuid4().hex,
+                                "caption": img_caption.strip() or uploaded_imgs[0].name,
+                                "note": img_note,
+                                "images": new_images,
+                            })
                             if save_user_data(st.session_state.user_data):
                                 st.session_state[upload_revision_key] = upload_revision + 1
-                                st.toast(f"이미지 {len(new_image_items)}개와 설명이 성공적으로 저장되었습니다!")
+                                st.toast(f"이미지 {len(new_images)}개를 한 자료로 저장했습니다!")
                                 st.rerun()
                             else:
-                                del stored_items[previous_count:]
+                                stored_items.pop()
                                 st.error("이미지 정보를 저장하지 못했습니다. 다시 시도해 주세요.")
 
             st.write("---")
             image_notes_list = q_data.get('image_notes', [])
-    
+            st.markdown(f"#### 🖼️ 저장된 이미지 목록 ({len(image_notes_list)}개)")
+
             if not image_notes_list:
                 st.caption("저장된 이미지 자료가 없습니다. 상단의 '➕ 새 이미지 및 설명 추가하기'를 눌러 자료를 등록해 보세요.")
             else:
-                st.markdown("#### 🖼️ 저장된 이미지 목록")
-                options_label = [f"[{i+1}] {item.get('caption', '제목 없음')}" for i, item in enumerate(image_notes_list)]
-                
+                options_label = [
+                    f"[{i+1}] {item.get('caption', '제목 없음')} · 이미지 {len(image_note_images(item))}장"
+                    for i, item in enumerate(image_notes_list)
+                ]
                 selected_img_idx = st.selectbox(
-                    "저장된 이미지를 선택하세요",
+                    "저장된 이미지 자료를 선택하세요",
                     options=range(len(image_notes_list)),
                     format_func=lambda i: options_label[i],
                     key=f"select_img_item_{q_text}"
                 )
-                
                 selected_item = image_notes_list[selected_img_idx]
-                st.write("")
+                selected_images = image_note_images(selected_item)
+                # 자료가 삭제되어 인덱스가 이동해도 수정 위젯의 상태가 섞이지 않도록 한다.
+                legacy_id = hashlib.sha256(str(selected_item.get("drive_file_id") or
+                    selected_item.get("image_base64") or selected_item.get("caption", "")).encode()).hexdigest()[:16]
+                item_key = f"{q_text}_{selected_img_idx}_{selected_item.get('id') or legacy_id}"
+                key_edit_item = f"edit_item_{item_key}"
                 col_img, col_text = st.columns([6, 4], gap="medium")
-    
+
                 with col_img:
                     st.markdown(f"##### 📷 {selected_item.get('caption', '이미지')}")
-                    show_stored_image(selected_item)
+                    render_image_note_carousel(selected_images, height=500)
 
                 with col_text:
-                    key_edit_item = f"edit_item_{selected_img_idx}_{q_text}"
-                    if key_edit_item not in st.session_state:
-                        st.session_state[key_edit_item] = False
-
                     col_n_title, col_n_btn = st.columns([60, 40], vertical_alignment="center")
                     with col_n_title:
                         st.markdown("##### 📝 이미지 설명")
                     with col_n_btn:
-                        if st.session_state[key_edit_item]:
-                            if st.button("💾 수정 저장", key=f"btn_save_item_{selected_img_idx}_{q_text}", type="primary", use_container_width=True):
-                                new_cap = st.session_state.get(f"edit_cap_{selected_img_idx}_{q_text}", selected_item.get('caption', ''))
-                                new_note = st.session_state.get(f"edit_note_{selected_img_idx}_{q_text}", selected_item.get('note', ''))
-                                
-                                st.session_state.user_data[q_text]['image_notes'][selected_img_idx]['caption'] = new_cap
-                                st.session_state.user_data[q_text]['image_notes'][selected_img_idx]['note'] = new_note
-                                
-                                save_user_data(st.session_state.user_data)
-                                st.toast("이미지 설명이 수정되었습니다!")
+                        if st.session_state.get(key_edit_item, False):
+                            if st.button("취소", key=f"cancel_{item_key}", use_container_width=True):
                                 st.session_state[key_edit_item] = False
                                 st.rerun()
                         else:
-                            if st.button("✏️ 설명 수정", key=f"btn_edit_item_{selected_img_idx}_{q_text}", use_container_width=True):
+                            if st.button("✏️ 설명 수정", key=f"btn_edit_{item_key}", use_container_width=True):
                                 st.session_state[key_edit_item] = True
                                 st.rerun()
 
-                    if st.session_state[key_edit_item]:
-                        st.text_input("제목/캡션 수정", value=selected_item.get('caption', ''), key=f"edit_cap_{selected_img_idx}_{q_text}")
-                        st.text_area("설명 내용 수정", value=selected_item.get('note', ''), height=200, key=f"edit_note_{selected_img_idx}_{q_text}")
-                    else:
-                        note_content = selected_item.get('note', '')
-                        if note_content:
-                            with st.container(border=True):
-                                render_formatted_content(note_content)
+                    # 왼쪽 이미지 뷰어와 독립적으로 오른쪽 설명만 세로 스크롤한다.
+                    with st.container(height=500, border=True):
+                        if st.session_state.get(key_edit_item, False):
+                            with st.form(key=f"edit_form_image_{item_key}"):
+                                new_cap = st.text_input("제목/캡션 수정", value=selected_item.get('caption', ''))
+                                new_note = st.text_area("설명 내용 수정", value=selected_item.get('note', ''), height=200)
+                                extra_files = st.file_uploader("이 자료에 이미지 추가 (선택)",
+                                    type=["png", "jpg", "jpeg", "webp", "gif"], accept_multiple_files=True)
+                                if st.form_submit_button("💾 수정 저장", type="primary"):
+                                    try:
+                                        extras = upload_image_note_batch(extra_files) if extra_files else []
+                                    except Exception as e:
+                                        st.error(f"이미지 업로드 실패: {e}. 기존 자료는 변경되지 않았습니다.")
+                                    else:
+                                        updated = dict(selected_item)
+                                        updated.update({"caption": new_cap.strip() or selected_item.get("caption", "이미지"),
+                                                        "note": new_note})
+                                        if extras:
+                                            updated.pop("drive_file_id", None)
+                                            updated.pop("image_base64", None)
+                                            updated["images"] = selected_images + extras
+                                            updated.setdefault("id", uuid.uuid4().hex)
+                                        image_notes_list[selected_img_idx] = updated
+                                        if save_user_data(st.session_state.user_data):
+                                            st.session_state[key_edit_item] = False
+                                            st.toast("이미지 자료가 수정되었습니다!")
+                                            st.rerun()
+                                        else:
+                                            image_notes_list[selected_img_idx] = selected_item
                         else:
-                            st.caption("작성된 설명 내용이 없습니다.")
-                    
-                    st.write("---")
-                    if st.button("🗑️ 선택된 이미지 삭제", key=f"del_img_{selected_img_idx}_{q_text}"):
-                        st.session_state.user_data[q_text]['image_notes'].pop(selected_img_idx)
-                        save_user_data(st.session_state.user_data)
-                        st.toast("이미지 자료가 삭제되었습니다.")
-                        st.rerun()
+                            note_content = selected_item.get('note', '')
+                            if note_content:
+                                render_formatted_content(note_content)
+                            else:
+                                st.caption("작성된 설명 내용이 없습니다.")
+
+                    if st.button("🗑️ 선택된 자료 삭제", key=f"del_img_{item_key}",
+                                 help="선택된 제목의 이미지와 설명 전체를 삭제합니다."):
+                        removed = image_notes_list.pop(selected_img_idx)
+                        if save_user_data(st.session_state.user_data):
+                            st.session_state.pop(key_edit_item, None)
+                            st.toast("이미지 자료가 삭제되었습니다.")
+                            st.rerun()
+                        else:
+                            image_notes_list.insert(selected_img_idx, removed)
 
 elif st.session_state.main_mode == "note":
 
@@ -1978,12 +2103,21 @@ elif st.session_state.main_mode == "note":
                     if not isinstance(entry, dict):
                         continue
                     for i, item in enumerate(entry.get("image_notes", [])):
-                        try:
-                            new_item, changed = migrate_image_item(item)
-                            entry["image_notes"][i] = new_item
-                            migrated_count += int(changed)
-                        except Exception as e:
-                            errors.append(f"문제 {str(question)[:30]} 이미지 {i+1}: {e}")
+                        if isinstance(item, dict) and isinstance(item.get("images"), list) and item["images"]:
+                            for j, image in enumerate(item["images"]):
+                                try:
+                                    new_image, changed = migrate_image_item(image)
+                                    item["images"][j] = new_image
+                                    migrated_count += int(changed)
+                                except Exception as e:
+                                    errors.append(f"문제 {str(question)[:30]} 자료 {i+1} 이미지 {j+1}: {e}")
+                        else:
+                            try:
+                                new_item, changed = migrate_image_item(item)
+                                entry["image_notes"][i] = new_item
+                                migrated_count += int(changed)
+                            except Exception as e:
+                                errors.append(f"문제 {str(question)[:30]} 이미지 {i+1}: {e}")
                 ok_notes = save_notes(notes_copy)
                 ok_data = save_user_data(data_copy)
                 if ok_notes:
