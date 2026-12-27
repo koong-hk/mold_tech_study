@@ -825,22 +825,36 @@ def get_drive_folder_id():
         raise RuntimeError('Streamlit Secrets에 [drive] folder_id 설정이 필요합니다.')
 
 
+IMAGE_FILE_TYPES = {
+    "PNG": (".png", "image/png"),
+    "JPEG": (".jpg", "image/jpeg"),
+    "WEBP": (".webp", "image/webp"),
+    "GIF": (".gif", "image/gif"),
+}
+
+
+def original_image_payload(uploaded_file):
+    """지원되는 실제 이미지인지 검증하고 원본 바이트를 그대로 반환한다."""
+    uploaded_file.seek(0)
+    payload = uploaded_file.read()
+    with Image.open(io.BytesIO(payload)) as source:
+        image_type = IMAGE_FILE_TYPES.get(source.format)
+        if not image_type:
+            raise ValueError("지원하지 않는 이미지 형식입니다. PNG, JPG, WEBP, GIF를 사용하세요.")
+        source.verify()
+    extension, mime = image_type
+    return payload, extension, mime
+
+
 def upload_image_to_drive(uploaded_file):
-    """이미지 업로드 후 실제 다운로드까지 검증. 실패하면 예외 발생."""
-    img = Image.open(uploaded_file)
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")
-    if img.mode == "L":
-        img = img.convert("RGB")
-    img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=83, optimize=True)
-    payload = buf.getvalue()
+    """리사이즈와 재압축 없이 원본을 저장하고 다운로드한 바이트까지 검증한다."""
+    payload, extension, mime = original_image_payload(uploaded_file)
     folder = get_drive_folder_id()
-    meta = {"name": f"mold_{uuid.uuid4().hex}.jpg", "parents": [folder], "mimeType": "image/jpeg"}
+    filename = f"mold_{uuid.uuid4().hex}{extension}"
+    meta = {"name": filename, "parents": [folder], "mimeType": mime}
     with get_drive_session() as session:
         resp = session.post("https://www.googleapis.com/upload/drive/v3/files", params={"uploadType":"multipart", "fields":"id,name,size", "supportsAllDrives":"true"},
-            files={"metadata": (None, json.dumps(meta), "application/json"), "file": ("image.jpg", payload, "image/jpeg")}, timeout=90)
+            files={"metadata": (None, json.dumps(meta), "application/json"), "file": (filename, payload, mime)}, timeout=90)
         if not resp.ok:
             try:
                 detail = resp.json().get("error", {})
@@ -852,8 +866,8 @@ def upload_image_to_drive(uploaded_file):
         file_id = resp.json()["id"]
         try:
             restored = _fetch_drive_image(session, file_id)
-            if not restored:
-                raise RuntimeError("업로드 검증 중 이미지가 비어 있습니다.")
+            if restored != payload:
+                raise RuntimeError("업로드된 이미지가 원본과 일치하지 않습니다.")
         except Exception:
             try:
                 session.delete(
@@ -907,7 +921,7 @@ def migrate_image_item(item):
     return new_item, True
 
 
-def show_stored_image(item, *, max_width=None):
+def show_stored_image(item, *, max_width=None, download_key=None, image_number=1):
     try:
         image = image_bytes_from_item(item)
         if max_width is None:
@@ -915,7 +929,20 @@ def show_stored_image(item, *, max_width=None):
         else:
             with Image.open(io.BytesIO(image)) as source:
                 display_width = min(source.width, max_width)
-            st.image(image, width=display_width)
+                width, height = source.size
+                image_type = IMAGE_FILE_TYPES.get(source.format)
+            # 화면 표시 폭만 제한하고 PNG 미리보기로 추가 JPEG 압축을 피한다.
+            st.image(image, width=display_width, output_format="PNG")
+            if download_key and image_type:
+                extension, mime = image_type
+                st.download_button(
+                    f"⬇️ 원본 다운로드 ({width}×{height})",
+                    data=image,
+                    file_name=f"image_{image_number}{extension}",
+                    mime=mime,
+                    key=download_key,
+                    help="저장된 이미지 파일을 추가 압축 없이 다운로드합니다."
+                )
     except Exception as e:
         st.warning(f"이미지를 불러올 수 없습니다: {e}")
 
@@ -1941,7 +1968,11 @@ elif st.session_state.main_mode == "note":
                 img_cols = st.columns(min(len(imgs), 3))
                 for idx, b64_img in enumerate(imgs):
                     with img_cols[idx % len(img_cols)]:
-                        show_stored_image(b64_img, max_width=720)
+                        show_stored_image(
+                            b64_img, max_width=720,
+                            download_key=f"note_image_original_{note['id']}_{idx}",
+                            image_number=idx + 1,
+                        )
 
             links = note.get("links", [])
             if not links and note.get("link"):
@@ -2004,7 +2035,7 @@ elif st.session_state.main_mode == "note":
                     placeholder="https://example.com/1\nhttps://example.com/2"
                 )
                 
-                uploaded_imgs = st.file_uploader("이미지 추가 첨부 (복수 선택 가능)", type=['png', 'jpg', 'jpeg', 'webp'], accept_multiple_files=True)
+                uploaded_imgs = st.file_uploader("이미지 추가 첨부 (복수 선택 가능)", type=['png', 'jpg', 'jpeg', 'webp'], accept_multiple_files=True, help="원본 해상도와 파일 형식을 유지하여 저장합니다.")
                 
                 keep_imgs = []
                 if existing_imgs:
@@ -2172,7 +2203,7 @@ elif st.session_state.main_mode == "note":
                     )
                     
                     new_links_raw = st.text_area("웹 링크 (URL - 줄바꿈으로 여러 개 입력)", height=80, placeholder="https://example.com/1\nhttps://example.com/2")
-                    uploaded_imgs = st.file_uploader("이미지 첨부 (복수 선택 가능)", type=['png', 'jpg', 'jpeg', 'webp'], accept_multiple_files=True)
+                    uploaded_imgs = st.file_uploader("이미지 첨부 (복수 선택 가능)", type=['png', 'jpg', 'jpeg', 'webp'], accept_multiple_files=True, help="원본 해상도와 파일 형식을 유지하여 저장합니다.")
                     
                     submit_note = st.form_submit_button("💾 노트 등록", type="primary")
                     
