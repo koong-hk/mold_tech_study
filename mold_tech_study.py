@@ -1357,6 +1357,198 @@ def load_excel_data(uploaded_file):
             })
     return df
 
+
+# 통합교재: 별도 목록(구글 시트)과 PDF(Google Drive)를 사용하며
+# 기존 기출문제 및 학습노트 시트는 수정하지 않는다.
+TEXTBOOK_SHEET = "통합교재"
+TEXTBOOK_HEADER = ["id", "title", "category", "topic", "description", "file_id", "filename", "updated_at"]
+
+
+def textbook_sheet(create=False):
+    gc = get_gspread_client()
+    if not gc:
+        raise RuntimeError("Google Sheets 인증을 확인하세요.")
+    workbook = gc.open(st.secrets["sheets"]["notes_sheet"])
+    try:
+        return workbook.worksheet(TEXTBOOK_SHEET)
+    except gspread.WorksheetNotFound:
+        if not create:
+            return None
+        try:
+            sheet = workbook.add_worksheet(title=TEXTBOOK_SHEET, rows=100, cols=len(TEXTBOOK_HEADER))
+        except gspread.APIError:
+            sheet = workbook.worksheet(TEXTBOOK_SHEET)
+        if not sheet.row_values(1):
+            sheet.update(range_name="A1:H1", values=[TEXTBOOK_HEADER], raw=True)
+        return sheet
+
+
+def textbook_records(sheet):
+    if sheet is None:
+        return []
+    rows = sheet.get_all_values()
+    if not rows:
+        return []
+    if rows[0][:len(TEXTBOOK_HEADER)] != TEXTBOOK_HEADER:
+        raise RuntimeError("통합교재 목록의 헤더가 일치하지 않습니다.")
+    return [dict(zip(TEXTBOOK_HEADER, (row + [""] * len(TEXTBOOK_HEADER))[:len(TEXTBOOK_HEADER)]))
+            for row in rows[1:] if len(row) > 0 and row[0]]
+
+
+def textbook_upload(uploaded):
+    payload = uploaded.getvalue()
+    if not payload.startswith(b"%PDF-") or len(payload) > 30 * 1024 * 1024:
+        raise ValueError("30MB 이하의 정상 PDF 파일을 선택하세요.")
+    filename = os.path.basename(uploaded.name)
+    # My Drive에 비공개 파일로 저장: 기존 이미지 폴더의 공유 설정을 상속하지 않음.
+    meta = {"name": filename, "mimeType": "application/pdf",
+            "description": "금형기술사 학습 시스템 통합교재"}
+    with get_drive_session() as session:
+        resp = session.post("https://www.googleapis.com/upload/drive/v3/files",
+            params={"uploadType": "multipart", "fields": "id,name,size"},
+            files={"metadata": (None, json.dumps(meta, ensure_ascii=False), "application/json"),
+                   "file": (filename, payload, "application/pdf")}, timeout=90)
+        resp.raise_for_status()
+        file_id = resp.json()["id"]
+        if resp.json().get("size") and int(resp.json()["size"]) != len(payload):
+            raise RuntimeError("업로드 용량이 일치하지 않습니다.")
+    return file_id, filename
+
+
+def textbook_row(sheet, book):
+    cell = sheet.find(book["id"], in_column=1)
+    if cell is None:
+        raise RuntimeError("목록이 변경되었습니다. 다시 열어 확인하세요.")
+    latest = (sheet.row_values(cell.row) + [""] * len(TEXTBOOK_HEADER))[:len(TEXTBOOK_HEADER)]
+    if latest != [book.get(k, "") for k in TEXTBOOK_HEADER]:
+        raise RuntimeError("다른 곳에서 교재가 수정되었습니다. 다시 열어 확인하세요.")
+    return cell.row
+
+
+def render_textbooks():
+    st.title("📚 통합교재")
+    password = str(st.secrets.get("chat_study_password", ""))
+    # 기존 개인 학습 기록 비밀번호를 재사용하여 PDF가 공개 URL에 노출되지 않도록 한다.
+    if not password:
+        st.info("통합교재를 사용하려면 Streamlit Secrets에 chat_study_password를 설정하세요.")
+        return
+    if not st.session_state.get("chat_study_unlocked"):
+        with st.form("textbook_unlock"):
+            entered = st.text_input("학습 기록 비밀번호", type="password")
+            submitted = st.form_submit_button("열기")
+        if submitted:
+            if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
+                st.session_state.chat_study_unlocked = True
+                st.rerun()
+            st.error("비밀번호가 맞지 않습니다.")
+        return
+    if st.button("통합교재 잠그기", key="textbook_lock"):
+        st.session_state.pop("chat_study_unlocked", None)
+        st.session_state.pop("textbook_payload", None)
+        st.rerun()
+    try:
+        sheet = textbook_sheet()
+        books = textbook_records(sheet)
+    except Exception:
+        st.error("통합교재 목록을 불러오지 못했습니다. Google Sheets 연결을 확인하세요.")
+        return
+    filters = st.columns([1, 2])
+    with filters[0]:
+        category = st.selectbox("과목", ["전체"] + list(NOTE_CATEGORIES), key="textbook_category")
+    with filters[1]:
+        keyword = st.text_input("제목·주제 검색", key="textbook_search")
+    matches = [b for b in books if (category == "전체" or b["category"] == category)
+               and keyword.casefold() in " ".join([b["title"], b["topic"], b["description"]]).casefold()]
+    st.caption(f"전체 {len(books)}권 · 검색 결과 {len(matches)}권")
+    with st.expander("＋ 새 통합교재 등록"):
+        with st.form("textbook_add"):
+            title = st.text_input("교재 제목")
+            subject = st.selectbox("과목", NOTE_CATEGORIES)
+            topic = st.text_input("세부 주제", placeholder="예: 드로잉")
+            description = st.text_area("학습 범위 및 설명")
+            uploaded = st.file_uploader("교재 PDF", type=["pdf"])
+            add = st.form_submit_button("등록 및 저장", type="primary")
+        if add:
+            if not title.strip() or not topic.strip() or uploaded is None:
+                st.warning("교재 제목, 세부 주제, PDF를 입력하세요.")
+            else:
+                try:
+                    sheet = textbook_sheet(create=True)
+                    fid, filename = textbook_upload(uploaded)
+                    row = [uuid.uuid4().hex, title.strip(), subject, topic.strip(), description.strip(),
+                           fid, filename, get_kst_today().isoformat()]
+                    sheet.append_row(row, value_input_option="RAW", table_range="A:H")
+                    st.toast("통합교재가 저장되었습니다.")
+                    st.rerun()
+                except Exception:
+                    st.error("교재를 저장하지 못했습니다. Drive 및 Sheets 연결을 확인하세요.")
+    if not matches:
+        st.info("등록된 통합교재가 없습니다." if not books else "검색 결과가 없습니다.")
+        return
+    matches.sort(key=lambda b: (b["category"], b["topic"], b["title"]))
+    st.dataframe(pd.DataFrame([{"과목": b["category"], "주제": b["topic"], "교재 제목": b["title"],
+                                "수정일": b["updated_at"]} for b in matches]),
+                 hide_index=True, use_container_width=True)
+    by_id = {b["id"]: b for b in matches}
+    selected = st.selectbox("열람할 교재", list(by_id), format_func=lambda i: f'{by_id[i]["topic"]} · {by_id[i]["title"]}')
+    book = by_id[selected]
+    st.subheader(book["title"])
+    if book["description"]:
+        st.write(book["description"])
+    st.caption(book["filename"])
+    if re.fullmatch(r"[A-Za-z0-9_-]+", book["file_id"]):
+        st.link_button("PDF 열기 · 인쇄", f'https://drive.google.com/file/d/{book["file_id"]}/view')
+    if st.button("PDF 다운로드 준비", key=f"textbook_download_{selected}"):
+        try:
+            with get_drive_session() as session:
+                resp = session.get(f'https://www.googleapis.com/drive/v3/files/{book["file_id"]}',
+                                   params={"alt": "media"}, timeout=90)
+                resp.raise_for_status()
+                if not resp.content.startswith(b"%PDF-"):
+                    raise RuntimeError("PDF 파일이 아닙니다.")
+                st.session_state.textbook_payload = (book["file_id"], resp.content)
+        except Exception:
+            st.error("PDF를 불러오지 못했습니다. Drive 파일 접근 권한을 확인하세요.")
+    prepared = st.session_state.get("textbook_payload")
+    if prepared and prepared[0] == book["file_id"]:
+        st.download_button("PDF 다운로드", data=prepared[1], file_name=book["filename"], mime="application/pdf")
+    with st.expander("교재 수정 · 교체"):
+        with st.form(f"textbook_edit_{selected}"):
+            title = st.text_input("교재 제목", book["title"])
+            options = list(dict.fromkeys([*NOTE_CATEGORIES, book["category"]]))
+            subject = st.selectbox("과목", options, index=options.index(book["category"]))
+            topic = st.text_input("세부 주제", book["topic"])
+            description = st.text_area("학습 범위 및 설명", book["description"])
+            replacement = st.file_uploader("새 PDF (선택 사항)", type=["pdf"])
+            edit = st.form_submit_button("변경사항 저장", type="primary")
+        if edit:
+            if not title.strip() or not topic.strip():
+                st.warning("교재 제목과 주제를 입력하세요.")
+            else:
+                try:
+                    row_index = textbook_row(sheet, book)
+                    fid, filename = (textbook_upload(replacement) if replacement else (book["file_id"], book["filename"]))
+                    sheet.update(range_name=f"A{row_index}:H{row_index}", values=[[selected, title.strip(), subject,
+                        topic.strip(), description.strip(), fid, filename, get_kst_today().isoformat()]], raw=True)
+                    st.session_state.pop("textbook_payload", None)
+                    st.toast("교재를 수정했습니다.")
+                    st.rerun()
+                except Exception:
+                    st.error("교재 수정에 실패했습니다. 최신 목록을 다시 확인하세요.")
+    with st.expander("목록에서 제거"):
+        st.caption("Drive 원본 PDF는 보존되고 교재 목록에서만 제거됩니다.")
+        confirm = st.checkbox("선택한 교재를 목록에서 제거합니다.", key=f"textbook_confirm_{selected}")
+        if st.button("목록에서 제거", disabled=not confirm, key=f"textbook_delete_{selected}"):
+            try:
+                row_index = textbook_row(sheet, book)
+                sheet.delete_rows(row_index)
+                st.session_state.pop("textbook_payload", None)
+                st.toast("교재를 목록에서 제거했습니다.")
+                st.rerun()
+            except Exception:
+                st.error("목록에서 제거하지 못했습니다. 최신 목록을 다시 확인하세요.")
+
+
 # -----------------------------------------------------------------------------
 # 7. 사이드바 구성
 # -----------------------------------------------------------------------------
@@ -1385,6 +1577,12 @@ with st.sidebar:
         if st.button("📖 학습노트", use_container_width=True, type=btn_note_type, key="btn_nav_note"):
             st.session_state.main_mode = "note"
             st.rerun()
+
+    if st.button("📚 통합교재", use_container_width=True,
+                 type="primary" if st.session_state.main_mode == "textbooks" else "secondary",
+                 key="btn_nav_textbooks"):
+        st.session_state.main_mode = "textbooks"
+        st.rerun()
 
     st.markdown("---")
     st.markdown("**🔍 문제 필터링**")
@@ -1494,6 +1692,8 @@ if st.session_state.main_mode == "daily_cards":
     render_daily_cards()
 elif st.session_state.main_mode == "chat_study":
     render_chat_study()
+elif st.session_state.main_mode == "textbooks":
+    render_textbooks()
 elif st.session_state.main_mode == "exam":
     if not st.session_state.show_detail:
         st.markdown("<h1>📚 금형기술사 기출문제 리스트</h1>", unsafe_allow_html=True)
