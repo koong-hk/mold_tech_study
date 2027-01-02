@@ -170,44 +170,119 @@ def get_gspread_client():
     except Exception as e:
         return None
 
-def render_card_audio(title, narration):
+def render_card_audio(title, narration, selected_cards):
+    """Read individual or selected cards in order, using a single speech queue."""
     import streamlit.components.v1 as components
 
-    payload = json.dumps(f"{title}. {narration}").replace("<", "\\u003c")
-    components.html("""
-        <button id="play" type="button">▶ 한국어로 듣기</button>
-        <button id="stop" type="button">■ 정지</button>
-        <span id="status" role="status"></span>
+    payload = json.dumps({
+        "current": [{"title": title, "text": narration}],
+        "selected": [
+            {"title": card_title, "text": card_narration}
+            for card_title, card_narration in selected_cards
+        ],
+    }).replace("<", "\\u003c")
+    components.html(r"""
+        <style>
+          body { margin: 0; font-family: system-ui, sans-serif; }
+          .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+          button { border: 1px solid #64748b; border-radius: 8px; padding: 9px 12px;
+                   background: #fff; color: #1e293b; font: inherit; cursor: pointer; }
+          #selected { background: #12625d; color: white; border-color: #12625d; }
+          button:disabled { opacity: .45; cursor: default; }
+          button:focus-visible { outline: 2px solid #0e7490; outline-offset: 2px; }
+          #status { display: block; font-size: 14px; color: #64748b; margin-top: 7px;
+                    overflow-wrap: anywhere; max-height: 46px; overflow-y: auto; }
+          @media (prefers-color-scheme: dark) { #status { color: #94a3b8; } }
+        </style>
+        <div class="controls">
+          <button id="selected" type="button">▶ 선택 카드 연속 재생</button>
+          <button id="single" type="button">▶ 현재 카드 듣기</button>
+          <button id="stop" type="button" disabled>■ 정지</button>
+        </div>
+        <span id="status" role="status" aria-live="polite"></span>
         <script>
+          const data = __AUDIO_PAYLOAD__;
           const speech = window.speechSynthesis;
           const status = document.getElementById("status");
-          document.getElementById("play").onclick = () => {
+          const stop = document.getElementById("stop");
+          const selected = document.getElementById("selected");
+          selected.disabled = !data.selected.length;
+          selected.textContent = "▶ 선택 카드 연속 재생 (" + data.selected.length + "장)";
+          let runId = 0;
+          let active = null;
+
+          // Short utterances reduce failures with long Korean technical passages.
+          function splitText(text) {
+            let remaining = String(text || "").trim().replace(/\s+/g, " ");
+            const parts = [];
+            while (remaining.length > 180) {
+              const sample = remaining.slice(0, 180);
+              const boundary = Math.max(sample.lastIndexOf(". "), sample.lastIndexOf("! "),
+                                        sample.lastIndexOf("? "), sample.lastIndexOf("。"),
+                                        sample.lastIndexOf(" "), 0);
+              const cut = boundary >= 60 ? boundary + 1 : 180;
+              parts.push(remaining.slice(0, cut).trim());
+              remaining = remaining.slice(cut).trim();
+            }
+            if (remaining) parts.push(remaining);
+            return parts;
+          }
+
+          function cancelPlayback(message = "") {
+            ++runId;
+            if (speech) speech.cancel();
+            active = null;
+            stop.disabled = true;
+            status.textContent = message;
+          }
+
+          function play(cards) {
+            if (!cards.length) return;
             if (!speech || !window.SpeechSynthesisUtterance) {
               status.textContent = "이 브라우저에서 음성 재생을 지원하지 않습니다.";
               return;
             }
-            speech.cancel();
-            const utterance = new SpeechSynthesisUtterance(PAYLOAD);
-            utterance.lang = "ko-KR";
-            const voice = speech.getVoices().find(v => /^ko\\b/i.test(v.lang));
-            if (voice) utterance.voice = voice;
-            utterance.rate = 0.92;
-            utterance.onstart = () => { status.textContent = "재생 중"; };
-            utterance.onend = () => { status.textContent = ""; };
-            utterance.onerror = event => {
-              if (!["canceled", "interrupted"].includes(event.error)) {
-                status.textContent = "재생할 수 없습니다. 기기의 한국어 음성 설정을 확인하세요.";
+            cancelPlayback();
+            const token = runId;
+            const queue = cards.flatMap((card, i) =>
+              splitText(card.title + ". " + (card.text || "")).map(text =>
+                ({ text, index: i, title: card.title })));
+            if (!queue.length) return;
+            const voice = speech.getVoices().find(v => /^ko(?:[-_]|$)/i.test(v.lang));
+            stop.disabled = false;
+            let position = 0;
+            function next() {
+              if (token !== runId) return;
+              if (position >= queue.length) {
+                active = null;
+                stop.disabled = true;
+                status.textContent = "재생 완료 · " + cards.length + "장";
+                return;
               }
-            };
-            speech.speak(utterance);
-          };
-          document.getElementById("stop").onclick = () => {
-            if (speech) speech.cancel();
-            status.textContent = "";
-          };
-          window.addEventListener("pagehide", () => { if (speech) speech.cancel(); });
+              const item = queue[position++];
+              status.textContent = "재생 중 " + (item.index + 1) + "/" + cards.length + " · " + item.title;
+              const utterance = new SpeechSynthesisUtterance(item.text);
+              utterance.lang = "ko-KR";
+              if (voice) utterance.voice = voice;
+              utterance.rate = 0.92;
+              active = utterance;
+              utterance.onend = () => { if (token === runId) next(); };
+              utterance.onerror = event => {
+                if (token !== runId) return;
+                cancelPlayback(["canceled", "interrupted"].includes(event.error)
+                  ? "재생이 중단되었습니다."
+                  : "재생할 수 없습니다. 기기의 한국어 음성 설정을 확인하세요.");
+              };
+              speech.speak(utterance);
+            }
+            next();
+          }
+          selected.onclick = () => play(data.selected);
+          document.getElementById("single").onclick = () => play(data.current);
+          stop.onclick = () => cancelPlayback("재생 정지");
+          window.addEventListener("pagehide", () => cancelPlayback());
         </script>
-    """.replace("PAYLOAD", payload), height=62)
+    """.replace("__AUDIO_PAYLOAD__", payload), height=145)
 
 
 def render_daily_cards():
@@ -249,12 +324,38 @@ def render_daily_cards():
         return f"{date} {time} · {category} · {title}"
 
     matches.sort(key=lambda card_id: tuple(cards[card_id][1][1:3]), reverse=True)
-    card_id = st.selectbox("암기카드 목록", matches, format_func=card_label)
+
+    def selection_key(card_id):
+        return f"daily_card_selected_{card_id}"
+
+    def set_selection(checked):
+        for match_id in matches:
+            st.session_state[selection_key(match_id)] = checked
+
+    selected_ids = []
+    with st.expander(f"암기카드 목록 · {len(matches)}장", expanded=True):
+        select_col, clear_col = st.columns(2)
+        select_col.button("전체 선택", key="daily_card_select_all",
+                          on_click=set_selection, args=(True,), use_container_width=True)
+        clear_col.button("선택 해제", key="daily_card_clear_all",
+                         on_click=set_selection, args=(False,), use_container_width=True)
+        st.caption("현재 검색·분야 필터에 해당하는 카드 목록입니다.")
+        with st.container(height=min(440, max(90, len(matches) * 46 + 16)), border=True):
+            for match_id in matches:
+                if st.checkbox(card_label(match_id), key=selection_key(match_id)):
+                    selected_ids.append(match_id)
+
+    st.caption(f"연속 재생 선택: {len(selected_ids)} / {len(matches)}장 · 목록 순서대로 재생")
+    card_id = st.selectbox("상세 보기 및 편집할 카드", matches, format_func=card_label,
+                           key="daily_card_detail")
     row_number, original = cards[card_id]
     _, _, _, category, title, summary, narration = original
+    render_card_audio(title, narration, [
+        (cards[match_id][1][4], cards[match_id][1][6])
+        for match_id in selected_ids
+    ])
     st.subheader(title)
     st.markdown(summary)
-    render_card_audio(title, narration)
 
     with st.expander("암기카드 편집"):
         password = str(st.secrets.get("chat_study_password", ""))
